@@ -164,26 +164,6 @@ __global__ void fused_residual_precond_kernel(const double* __restrict__ X_r,
     }
 }
 
-__global__ void dot_kernel(const double* __restrict__ a,
-                           const double* __restrict__ b,
-                           double* __restrict__ d_out, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    double val = (idx < n) ? (a[idx] * b[idx]) : 0.0;
-    double block_sum = block_reduce_sum(val);
-    if (threadIdx.x == 0 && block_sum != 0.0) {
-        atomicAdd(d_out, block_sum);
-    }
-}
-
-__global__ void axpy_kernel(double* __restrict__ y,
-                            const double* __restrict__ x,
-                            double alpha, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        y[idx] += alpha * x[idx];
-    }
-}
-
 __global__ void scale_kernel(double* __restrict__ x, double alpha, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
@@ -191,34 +171,82 @@ __global__ void scale_kernel(double* __restrict__ x, double alpha, int n) {
     }
 }
 
-// Host helper: GPU dot product
-double gpu_dot(const double* d_a, const double* d_b, double* d_scalar, int n) {
-    CUDA_CHECK(cudaMemset(d_scalar, 0, sizeof(double)));
-    int grid = (n + kBlockSize - 1) / kBlockSize;
-    dot_kernel<<<grid, kBlockSize>>>(d_a, d_b, d_scalar, n);
-    double result = 0.0;
-    CUDA_CHECK(cudaMemcpy(&result, d_scalar, sizeof(double), cudaMemcpyDeviceToHost));
-    return result;
+// Gram-Schmidt step 1: all projection coefficients in one launch.
+// Block j (j < m) computes coef[j] = V_j . v with a block reduction (same
+// pattern as project_kernel). If launched with m+1 blocks, block m computes
+// coef[m] = v . v, so the original norm comes for free in the same launch.
+__global__ void gs_coeffs_kernel(const double* __restrict__ V,
+                                 const double* __restrict__ v,
+                                 double* __restrict__ coef,
+                                 int n, int m) {
+    int j = blockIdx.x;
+    const double* a = (j < m) ? V + static_cast<size_t>(j) * n : v;
+
+    double partial = 0.0;
+    for (int k = threadIdx.x; k < n; k += blockDim.x) {
+        partial += a[k] * v[k];
+    }
+    double total = block_reduce_sum(partial);
+    if (threadIdx.x == 0) coef[j] = total;
 }
 
-// Host helper: Two-pass Classical Gram-Schmidt on GPU
-bool gpu_orthonormalize_against(const double* d_V, int m, double* d_v,
-                                double* d_scalar, int n) {
-    double orig_norm_sq = gpu_dot(d_v, d_v, d_scalar, n);
-    if (!std::isfinite(orig_norm_sq) || orig_norm_sq <= 0.0) return false;
-    double orig_norm = std::sqrt(orig_norm_sq);
+// Gram-Schmidt step 2: v[i] -= sum_j coef[j] * V_j[i], one thread per row.
+// Coefficients are staged through shared memory in chunks of kBlockSize;
+// reads of V_j[i] are coalesced across the warp. Must launch with kBlockSize threads.
+__global__ void gs_update_kernel(const double* __restrict__ V,
+                                 const double* __restrict__ coef,
+                                 double* __restrict__ v,
+                                 int n, int m) {
+    __shared__ double s_coef[kBlockSize];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
 
+    double acc = 0.0;
+    for (int base = 0; base < m; base += kBlockSize) {
+        int cnt = min(kBlockSize, m - base);
+        if (threadIdx.x < cnt) s_coef[threadIdx.x] = coef[base + threadIdx.x];
+        __syncthreads();
+        if (i < n) {
+            for (int jj = 0; jj < cnt; ++jj) {
+                acc += s_coef[jj] * V[static_cast<size_t>(base + jj) * n + i];
+            }
+        }
+        __syncthreads();
+    }
+    if (i < n) v[i] -= acc;
+}
+
+// Host helper: two-pass classical Gram-Schmidt (CGS2) on GPU.
+// d_work must hold at least m + 2 doubles. Each pass is 2 kernel launches
+// (all coefficients, then one fused update), and the only device-to-host
+// transfer is a single 2-double copy {orig_norm^2, new_norm^2} at the end.
+// The previous version did a dot kernel + blocking cudaMemcpy + axpy kernel
+// per basis vector per pass (2m host syncs, ~4m launches).
+bool gpu_orthonormalize_against(const double* d_V, int m, double* d_v,
+                                double* d_work, int n) {
     int grid = (n + kBlockSize - 1) / kBlockSize;
+
     for (int pass = 0; pass < 2; ++pass) {
-        for (int j = 0; j < m; ++j) {
-            const double* d_vj = d_V + static_cast<size_t>(j) * n;
-            double proj = gpu_dot(d_vj, d_v, d_scalar, n);
-            axpy_kernel<<<grid, kBlockSize>>>(d_v, d_vj, -proj, n);
+        // Pass 0 launches m+1 blocks so block m records ||v||^2 into d_work[m].
+        int coef_blocks = (pass == 0) ? m + 1 : m;
+        if (coef_blocks > 0) {
+            gs_coeffs_kernel<<<coef_blocks, kBlockSize>>>(d_V, d_v, d_work, n, m);
+        }
+        if (m > 0) {
+            gs_update_kernel<<<grid, kBlockSize>>>(d_V, d_work, d_v, n, m);
         }
     }
+    // ||v||^2 after projection -> d_work[m + 1] (m = 0 means "just v . v").
+    gs_coeffs_kernel<<<1, kBlockSize>>>(d_V, d_v, d_work + m + 1, n, 0);
 
-    double new_norm_sq = gpu_dot(d_v, d_v, d_scalar, n);
+    double norms_sq[2];
+    CUDA_CHECK(cudaMemcpy(norms_sq, d_work + m, 2 * sizeof(double),
+                          cudaMemcpyDeviceToHost));
+    double orig_norm_sq = norms_sq[0];
+    double new_norm_sq = norms_sq[1];
+
+    if (!std::isfinite(orig_norm_sq) || orig_norm_sq <= 0.0) return false;
     if (!std::isfinite(new_norm_sq) || new_norm_sq <= 0.0) return false;
+    double orig_norm = std::sqrt(orig_norm_sq);
     double new_norm = std::sqrt(new_norm_sq);
 
     if (new_norm <= kLinDepTol * orig_norm) return false;
@@ -251,6 +279,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
     double *d_V = nullptr, *d_AV = nullptr;
     double *d_X = nullptr, *d_AX = nullptr, *d_T = nullptr;
     double *d_H = nullptr, *d_Q = nullptr, *d_scalar = nullptr;
+    double *d_gs_work = nullptr;  // Gram-Schmidt coefficients + 2 norms
 
     CUDA_CHECK(cudaMalloc(&d_A, static_cast<size_t>(n) * n * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&d_diagA, n * sizeof(double)));
@@ -262,6 +291,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
     CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(max_subspace) * max_subspace * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&d_Q, static_cast<size_t>(max_subspace) * nroots * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&d_scalar, sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&d_gs_work, static_cast<size_t>(max_subspace + 2) * sizeof(double)));
 
     CUDA_CHECK(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(double), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_diagA, h_diagA.data(), n * sizeof(double), cudaMemcpyHostToDevice));
@@ -274,7 +304,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
         for (int i = 0; i < n; ++i) h_col[i] = guess[i][j];
         double* d_dest = d_V + static_cast<size_t>(m) * n;
         CUDA_CHECK(cudaMemcpy(d_dest, h_col.data(), n * sizeof(double), cudaMemcpyHostToDevice));
-        if (gpu_orthonormalize_against(d_V, m, d_dest, d_scalar, n)) {
+        if (gpu_orthonormalize_against(d_V, m, d_dest, d_gs_work, n)) {
             ++m;
         }
     }
@@ -388,7 +418,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
             CUDA_CHECK(cudaMemcpy(d_dest, d_T + static_cast<size_t>(r) * n,
                                   n * sizeof(double), cudaMemcpyDeviceToDevice));
 
-            if (gpu_orthonormalize_against(d_V, m, d_dest, d_scalar, n)) {
+            if (gpu_orthonormalize_against(d_V, m, d_dest, d_gs_work, n)) {
                 ++m;
                 ++added;
             } else {
@@ -422,6 +452,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
     cudaFree(d_H);
     cudaFree(d_Q);
     cudaFree(d_scalar);
+    cudaFree(d_gs_work);
 
     return res;
 }
