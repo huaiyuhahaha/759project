@@ -164,6 +164,8 @@ On n = 8, all four backends converged in 7 iterations (final subspace 8; 6 dropp
 
 ### Kernel profile breakdown (median ms and share of solve)
 
+> **Timing note:** in this CHTC run the GPU `matvec` timer stopped right after the kernel *launch*, so the GPU `matvec` column (0.01–0.04 ms) does not include the kernel's run time; that time was counted in `project`, whose `cudaMemcpy` waits for it. Total solve times are unaffected. The timer now synchronizes before stopping; see the Euler results below for corrected GPU profiles.
+
 | Backend | n | Total (ms) | `matvec` | `orthogonalize` | `project` | `eigensolve` | `ritz` | `precondition` | `other` |
 |---|---|---|---|---|---|---|---|---|---|
 | Serial | 512 | 8.73 | 8.33 (95%) | 0.08 (1%) | 0.06 (1%) | 0.18 (2%) | 0.05 (1%) | 0.02 (0%) | 0.01 (0%) |
@@ -187,10 +189,50 @@ On n = 8, all four backends converged in 7 iterations (final subspace 8; 6 dropp
 **Performance analysis:**
 - **GPU beats OpenMP-8 and PySCF-8 across all sizes:** With batched orthogonalization and reduced transfer/allocation overhead, `Backend::CUDA` outperforms both 8-thread OpenMP (1.64× faster at n = 512, 3.13× at n = 1024, 5.27× at n = 2048) and 8-thread PySCF (5.55× faster at n = 512, 3.48× at n = 1024, 3.18× at n = 2048).
 - **Custom CUDA vs cuBLAS:** Custom `Backend::CUDA` is slightly faster than `Backend::cuBLAS` at these moderate matrix sizes (1.10 ms vs 2.06 ms at n = 512; 3.21 ms vs 4.00 ms at n = 2048) because custom fused kernels avoid cuBLAS handle/dispatch overhead during small-subspace orthogonalization (`0.40–0.46 ms` vs `1.24–1.38 ms`) and skinny matrix-vector products (`0.01 ms` vs `0.03–0.04 ms`).
-- **Remaining GPU scaling behavior:** Compute kernels (`matvec`, `orthogonalize`, `project`, `eigensolve`, `ritz`, `precondition`) together take under **0.90 ms** even at n = 2048; the remaining 2.32–2.42 ms in `other` is dominated by the one-time host-to-device transfer of the dense n×n matrix A (32 MB at n = 2048).
+- **Remaining GPU scaling behavior:** On CHTC, `other` (2.32–2.42 ms at n = 2048) is dominated by the one-time host-to-device transfer of the dense n×n matrix A (32 MB at n = 2048). With the corrected timer (Euler results below), the memory-bound `matvec` is the largest remaining GPU cost at n = 2048 (1.60 ms, 44% of the solve).
 - **C++ vs PySCF iteration count:** C++ converges in 3–4 iterations (12–15 matvecs) without restarting, whereas PySCF `davidson1` (default `max_space=12`, effective space 24) restarts once and takes 12 iterations (31–32 matvecs), using OpenBLAS `dgemv` for its matrix-vector products.
 
 **Thread settings and affinity:**
 - All runs set `OMP_PLACES=cores` and `OMP_PROC_BIND=close`.
 - C++ OpenMP threads are pinned one per physical core with BLAS threads pinned to 1.
 - PySCF runs set `OMP_NUM_THREADS` and `OPENBLAS/MKL/BLIS_NUM_THREADS` to 1 or 8; `libgomp` pins the main Python thread to core 0 while OpenBLAS worker threads run across available cores.
+
+## Performance snapshot (Euler, same-GPU before/after)
+
+**Setup:**
+- Hardware: Euler `instruction` partition, node `euler03`, NVIDIA RTX 4000 SFF Ada Generation; Slurm job with 1 GPU and `-c 8`.
+- Software: CUDA 13.0 (`cuda_13.0.r13.0/compiler.36260728_0`), `module load nvidia/cuda/13.0.0`.
+- Inputs, solve settings, and timing method are the same as the CHTC snapshot above (one warm-up, five timed solves, median ms).
+- The GPU `matvec` timer synchronizes before stopping, so `matvec` includes the kernel's run time.
+- GPU buffers are reused across solves (`get_workspace()`), so device allocation happens in the warm-up solve and is not part of the timed solves.
+- All four E2E checks (`checks/run_davidson_e2e.py`) passed for every version below.
+
+### Effect of each GPU change (Backend::CUDA, same node)
+
+| Version | Commit | n | Total (ms) | `matvec` | `orthogonalize` | `other` |
+|---|---|---|---|---|---|---|
+| Original CUDA backend | `ae7cfd0` | 512 | 6.93 | 0.24 | 4.67 | 1.43 |
+| | | 1024 | 8.02 | 0.75 | 3.51 | 3.22 |
+| | | 2048 | 17.10 | 1.60 | 3.00 | 12.14 |
+| + batched Gram–Schmidt | `88547c8` | 512 | 2.77 | 0.23 | 0.45 | 1.53 |
+| | | 1024 | 6.41 | 0.74 | 0.44 | 4.73 |
+| | | 2048 | 14.54 | 1.60 | 0.44 | 12.16 |
+| + setup/transfer changes, cuBLAS backend, timer fix | `bdda43f` + this fix | 512 | 1.15 | 0.23 | 0.40 | 0.13 |
+| | | 1024 | 1.86 | 0.74 | 0.39 | 0.40 |
+| | | 2048 | 3.60 | 1.60 | 0.40 | 1.40 |
+
+- **Batched Gram–Schmidt:** `orthogonalize` is 10.4× / 8.0× / 6.8× faster at n = 512 / 1024 / 2048 (one host sync per new vector instead of one per basis vector); whole solve 2.50× / 1.25× / 1.18× faster, because `other` dominates at larger n.
+- **Setup/transfer changes:** `other` at n = 2048 drops from 12.16 ms to 1.40 ms; whole solve 4.04× faster.
+- **Overall:** final CUDA is 6.0× / 4.3× / 4.75× faster than the original CUDA backend.
+
+### Final backends on Euler (`euler03`)
+
+| n | C++ serial | C++ CUDA | C++ cuBLAS | CUDA vs serial | cuBLAS vs serial |
+|---|---|---|---|---|---|
+| 512 | 11.54 | 1.15 | 3.89 | 10.0× | 3.0× |
+| 1024 | 39.61 | 1.86 | 5.36 | 21.3× | 7.4× |
+| 2048 | 146.22 | 3.60 | 6.51 | 40.6× | 22.5× |
+
+CUDA kernel profile at n = 2048: `matvec` 1.60 ms (44%), `orthogonalize` 0.40 (11%), `project` 0.05, `eigensolve` 0.08, `ritz` 0.07, `other` 1.40 (39%). All runs converged with max independent residual ≤ 8.04e-9, ‖XᵀX − I‖_F ≤ 4.96e-15, and max |λ − eigvalsh| ≤ 1.901e-13.
+
+The OpenMP-8 and PySCF-8 rows from these GPU-node jobs are not reported here: `-c 8` on this node gave 4 physical cores with hyperthreading (CPUs `29-32,77-80`), so they are not comparable to the CPU-node scaling results.
