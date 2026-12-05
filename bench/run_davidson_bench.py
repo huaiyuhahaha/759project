@@ -1,13 +1,13 @@
 """Benchmark the Davidson solver: serial baseline, OpenMP backend, CUDA backend, and PySCF.
 
-Builds bench/davidson_bench.cpp (and davidson.cu) once; all C++ / CUDA backends
+Builds bench/davidson_bench.cpp (and davidson.cu, davidson_cublas.cu) once; all C++ / CUDA backends
 live in the same binary, so compiler flags are identical. For each n it first
 writes the inputs with `davidson_bench <n> dump`: the seeded matrix and the
 initialize_vector(4, A) guess as raw float64. It computes NumPy eigvalsh(A)[:4]
 from that file as the reference. It then runs on those inputs:
 - the C++ serial backend;
 - the C++ OpenMP backend at 1, 2, 4, 8 threads (capped at the CPUs available);
-- the CUDA GPU backend;
+- the CUDA GPU backend and cuBLAS GPU backend;
 - PySCF's davidson1 at 1 and 8 threads, via bench/pyscf_davidson_bench.py.
 
 Usage (needs nvcc, g++ with OpenMP, NumPy and PySCF; works from any directory):
@@ -93,10 +93,11 @@ nvcc_ver = subprocess.run(["nvcc", "--version"], capture_output=True, text=True)
 with tempfile.TemporaryDirectory() as tmp:
     exe = pathlib.Path(tmp) / "davidson_bench"
     if use_cuda:
-        flags_desc = " ".join([*NVCC_FLAGS, "-Xcompiler", ",".join(HOST_FLAGS)])
+        flags_desc = " ".join([*NVCC_FLAGS, "-Xcompiler", ",".join(HOST_FLAGS), "-lcublas"])
         build = ["nvcc", *NVCC_FLAGS, "-Xcompiler", ",".join(HOST_FLAGS),
                  f"-I{ROOT}", str(ROOT / "matrix.cpp"), str(ROOT / "davidson.cpp"),
-                 str(ROOT / "davidson.cu"), str(ROOT / "bench" / "davidson_bench.cpp"),
+                 str(ROOT / "davidson.cu"), str(ROOT / "davidson_cublas.cu"),
+                 str(ROOT / "bench" / "davidson_bench.cpp"), "-lcublas",
                  "-o", str(exe)]
     else:
         flags_desc = " ".join(CPU_ONLY_FLAGS)
@@ -132,6 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
             results.append(run_cpp(exe, n, "openmp", t))
         if use_cuda:
             results.append(run_cpp(exe, n, "cuda", 1))
+            results.append(run_cpp(exe, n, "cublas", 1))
         for t in pyscf_threads:
             results.append(run_pyscf(n, inputs, t))
         print(f"  n={n} done", flush=True)
@@ -139,6 +141,7 @@ with tempfile.TemporaryDirectory() as tmp:
 serial_by_n = {r["n"]: r for r in results if r["backend"] == "serial"}
 omp_by_nt = {(r["n"], r["threads"]): r for r in results if r["backend"] == "openmp"}
 cuda_by_n = {r["n"]: r for r in results if r["backend"] == "cuda"}
+cublas_by_n = {r["n"]: r for r in results if r["backend"] == "cublas"}
 
 for r in results:
     s = serial_by_n[r["n"]]
@@ -158,7 +161,7 @@ for r in results:
         r["deig"] = max(abs(a - b) for a, b in zip(r["eigenvalues"], s["eigenvalues"]))
         if r["iterations"] != s["iterations"] or r["deig"] > EIG_MATCH_TOL:
             failures.append(f"{label}: differs from serial (iterations or eigenvalues)")
-    if r["backend"] == "cuda":
+    if r["backend"] in ("cuda", "cublas"):
         r["deig"] = max(abs(a - b) for a, b in zip(r["eigenvalues"], s["eigenvalues"]))
         if r["deig"] > REF_ACCEPT:
             failures.append(f"{label}: differs from serial by {r['deig']:.3e}")
@@ -178,7 +181,7 @@ print("-" * len(header))
 for r in results:
     if r["backend"] == "pyscf":
         continue
-    thr_label = "gpu" if r["backend"] == "cuda" else r["threads"]
+    thr_label = "gpu" if r["backend"] in ("cuda", "cublas") else r["threads"]
     print(f"{r['n']:>5} {r['backend']:>8} {thr_label:>3} {1e3 * r['median']:>10.2f} "
           f"{r['speedup']:>8.2f} {r['iterations']:>5} {r['subspace']:>8} "
           f"{r['max_residual']:>17.3e} {r.get('deig', 0.0):>19.3e} {r['ref_err']:>17.3e} "
@@ -193,7 +196,7 @@ def print_profile(title, rows):
         total = r["median"]
         cells = [r["profile"][k] for k in KERNELS]
         other = total - sum(cells)
-        thr_label = "gpu" if r["backend"] == "cuda" else r["threads"]
+        thr_label = "gpu" if r["backend"] in ("cuda", "cublas") else r["threads"]
         print(f"{r['n']:>5} {thr_label:>3} {1e3 * total:>9.2f} "
               + " ".join(f"{1e3 * c:>7.2f} ({100 * c / total:>3.0f}%)" for c in cells)
               + f" {1e3 * other:>7.2f} ({100 * other / total:>3.0f}%)")
@@ -209,6 +212,10 @@ cuda_rows = [r for r in results if r["backend"] == "cuda"]
 if cuda_rows:
     print_profile("CUDA kernel profile (note: host-device transfers & sync appear in 'other' if unprofiled):",
                   cuda_rows)
+cublas_rows = [r for r in results if r["backend"] == "cublas"]
+if cublas_rows:
+    print_profile("cuBLAS kernel profile (note: host-device transfers & sync appear in 'other' if unprofiled):",
+                  cublas_rows)
 
 pyscf_rows = [r for r in results if r["backend"] == "pyscf"]
 if pyscf_rows:
@@ -224,9 +231,10 @@ if pyscf_rows:
         is_last_thr = (t == max(pyscf_threads))
         cpp_rows = ([("C++ serial", serial_by_n[n])] if t == 1 else []) + \
                    ([("C++ OpenMP", omp_by_nt[(n, t)])] if (n, t) in omp_by_nt else []) + \
-                   ([("C++ CUDA", cuda_by_n[n])] if is_last_thr and n in cuda_by_n else [])
+                   ([("C++ CUDA", cuda_by_n[n])] if is_last_thr and n in cuda_by_n else []) + \
+                   ([("C++ cuBLAS", cublas_by_n[n])] if is_last_thr and n in cublas_by_n else [])
         for name, r in cpp_rows:
-            thr_label = "gpu" if name == "C++ CUDA" else t
+            thr_label = "gpu" if name in ("C++ CUDA", "C++ cuBLAS") else t
             print(f"{n:>5} {thr_label:>3} {name:>10} {1e3 * r['median']:>10.2f} {r['speedup']:>13.2f} "
                   f"{'':>13} {r['iterations']:>5} {r['subspace']:>7} "
                   f"{'all' if r['converged'] else 'NOT':>10} {r['max_residual']:>17.3e} "

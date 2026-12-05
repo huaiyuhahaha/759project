@@ -1,7 +1,7 @@
 // Davidson benchmark on seeded dense symmetric diagonally dominant matrices.
 //
-//   davidson_bench <n> <serial|openmp|cuda>   time the C++ / CUDA solver
-//   davidson_bench <n> dump <file>            write the benchmark inputs for PySCF
+//   davidson_bench <n> <serial|openmp|cuda|cublas>   time the C++ / CUDA solver
+//   davidson_bench <n> dump <file>                   write the benchmark inputs for PySCF
 //
 // Times only the Davidson() call: one warm-up solve, then kRuns measured solves
 // on the same matrix and guess. Prints one JSON object with the timings, the
@@ -86,7 +86,7 @@ int run(int n, Backend backend, const char* backend_name) {
     const Matrix guess = initialize_vector(kRoots, A);
 
 #ifdef USE_CUDA
-    if (backend == Backend::CUDA) {
+    if (backend == Backend::CUDA || backend == Backend::CuBLAS) {
         cudaFree(0);  // initialize CUDA context before warm-up
     }
 #endif
@@ -94,7 +94,7 @@ int run(int n, Backend backend, const char* backend_name) {
     auto eigs_match = [&](const std::vector<double>& a, const std::vector<double>& b) {
         if (a.size() != b.size())
             return false;
-        if (backend != Backend::CUDA)
+        if (backend != Backend::CUDA && backend != Backend::CuBLAS)
             return a == b;
         // GPU atomicAdd reductions can vary by a few ULPs across runs.
         for (std::size_t i = 0; i < a.size(); ++i)
@@ -219,7 +219,7 @@ int dump(int n, const char* path) {
 int main(int argc, char** argv) {
     const bool dumping = argc == 4 && std::strcmp(argv[2], "dump") == 0;
     if (argc != 3 && !dumping) {
-        std::fprintf(stderr, "usage: %s <n> <serial|openmp|cuda>\n       %s <n> dump <file>\n",
+        std::fprintf(stderr, "usage: %s <n> <serial|openmp|cuda|cublas>\n       %s <n> dump <file>\n",
                      argv[0], argv[0]);
         return 2;
     }
@@ -244,6 +244,8 @@ int main(int argc, char** argv) {
         backend = Backend::OpenMP;
     else if (std::strcmp(argv[2], "cuda") == 0)
         backend = Backend::CUDA;
+    else if (std::strcmp(argv[2], "cublas") == 0)
+        backend = Backend::CuBLAS;
     else {
         std::fprintf(stderr, "bad backend '%s'\n", argv[2]);
         return 2;

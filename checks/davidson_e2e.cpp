@@ -195,6 +195,8 @@ int main(int argc, char** argv) {
             backend = Backend::OpenMP;
         else if (std::strcmp(argv[1], "cuda") == 0)
             backend = Backend::CUDA;
+        else if (std::strcmp(argv[1], "cublas") == 0)
+            backend = Backend::CuBLAS;
         else
             return usage(argv[0]);
 

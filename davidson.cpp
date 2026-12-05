@@ -190,6 +190,8 @@ DavidsonResult Davidson(const Matrix& A, const Matrix& guess, int nroots,
         throw std::invalid_argument("Davidson requires tol > 0 and max_iter >= 1");
     if (backend == Backend::CUDA)
         return DavidsonCUDA(A, guess, nroots, tol, max_iter);
+    if (backend == Backend::CuBLAS)
+        return DavidsonCuBLAS(A, guess, nroots, tol, max_iter);
         
     DavidsonResult result;
     DavidsonProfile& prof = result.profile;

@@ -29,8 +29,106 @@ double elapsed_sec(Clock::time_point t0) {
     return std::chrono::duration<double>(Clock::now() - t0).count();
 }
 
+// Persistent device workspace to avoid repeated cudaMalloc/cudaFree across calls
+struct GpuWorkspace {
+    size_t cap_A = 0;
+    size_t cap_diag = 0;
+    size_t cap_sub = 0;
+    size_t cap_roots = 0;
+    size_t cap_H = 0;
+    size_t cap_Q = 0;
+    size_t cap_gs = 0;
 
-// Warp & Block Reduction Helper
+    double* d_A = nullptr;
+    double* d_diagA = nullptr;
+    double* d_V = nullptr;
+    double* d_AV = nullptr;
+    double* d_X = nullptr;
+    double* d_AX = nullptr;
+    double* d_R = nullptr;  // raw residuals for fallback when all T_r drop
+    double* d_T = nullptr;
+    double* d_H = nullptr;
+    double* d_Q = nullptr;
+    double* d_norm_sq = nullptr;
+    double* d_gs_work = nullptr;
+
+    void ensure(int n, int max_subspace, int nroots) {
+        size_t req_A = static_cast<size_t>(n) * n;
+        size_t req_diag = static_cast<size_t>(n);
+        size_t req_sub = static_cast<size_t>(max_subspace) * n;
+        size_t req_roots = static_cast<size_t>(nroots) * n;
+        size_t req_H = static_cast<size_t>(max_subspace) * max_subspace;
+        size_t req_Q = static_cast<size_t>(max_subspace) * nroots;
+        size_t req_gs = static_cast<size_t>(max_subspace + 2);
+
+        if (req_A > cap_A) {
+            cudaFree(d_A);
+            CUDA_CHECK(cudaMalloc(&d_A, req_A * sizeof(double)));
+            cap_A = req_A;
+        }
+        if (req_diag > cap_diag) {
+            cudaFree(d_diagA);
+            CUDA_CHECK(cudaMalloc(&d_diagA, req_diag * sizeof(double)));
+            cap_diag = req_diag;
+        }
+        if (req_sub > cap_sub) {
+            cudaFree(d_V);
+            cudaFree(d_AV);
+            CUDA_CHECK(cudaMalloc(&d_V, req_sub * sizeof(double)));
+            CUDA_CHECK(cudaMalloc(&d_AV, req_sub * sizeof(double)));
+            cap_sub = req_sub;
+        }
+        if (req_roots > cap_roots) {
+            cudaFree(d_X);
+            cudaFree(d_AX);
+            cudaFree(d_R);
+            cudaFree(d_T);
+            cudaFree(d_norm_sq);
+            CUDA_CHECK(cudaMalloc(&d_X, req_roots * sizeof(double)));
+            CUDA_CHECK(cudaMalloc(&d_AX, req_roots * sizeof(double)));
+            CUDA_CHECK(cudaMalloc(&d_R, req_roots * sizeof(double)));
+            CUDA_CHECK(cudaMalloc(&d_T, req_roots * sizeof(double)));
+            CUDA_CHECK(cudaMalloc(&d_norm_sq, static_cast<size_t>(nroots) * sizeof(double)));
+            cap_roots = req_roots;
+        }
+        if (req_H > cap_H) {
+            cudaFree(d_H);
+            CUDA_CHECK(cudaMalloc(&d_H, req_H * sizeof(double)));
+            cap_H = req_H;
+        }
+        if (req_Q > cap_Q) {
+            cudaFree(d_Q);
+            CUDA_CHECK(cudaMalloc(&d_Q, req_Q * sizeof(double)));
+            cap_Q = req_Q;
+        }
+        if (req_gs > cap_gs) {
+            cudaFree(d_gs_work);
+            CUDA_CHECK(cudaMalloc(&d_gs_work, req_gs * sizeof(double)));
+            cap_gs = req_gs;
+        }
+    }
+
+    ~GpuWorkspace() {
+        cudaFree(d_A);
+        cudaFree(d_diagA);
+        cudaFree(d_V);
+        cudaFree(d_AV);
+        cudaFree(d_X);
+        cudaFree(d_AX);
+        cudaFree(d_R);
+        cudaFree(d_T);
+        cudaFree(d_H);
+        cudaFree(d_Q);
+        cudaFree(d_norm_sq);
+        cudaFree(d_gs_work);
+    }
+};
+
+GpuWorkspace& get_workspace() {
+    static GpuWorkspace ws;
+    return ws;
+}
+
 __device__ double block_reduce_sum(double val) {
     __shared__ double warp_sums[32];
     int lane = threadIdx.x & 31;
@@ -52,7 +150,6 @@ __device__ double block_reduce_sum(double val) {
     return val;
 }
 
-
 __global__ void matvec_block_kernel(const double* __restrict__ A,
                                     const double* __restrict__ V_block,
                                     double* __restrict__ W,
@@ -71,9 +168,9 @@ __global__ void matvec_block_kernel(const double* __restrict__ A,
         int v_row = t * kTile + threadIdx.y;
 
         tileA[threadIdx.y][threadIdx.x] =
-            (row < n && a_col < n) ? A[row * n + a_col] : 0.0;
+            (row < n && a_col < n) ? A[static_cast<size_t>(row) * n + a_col] : 0.0;
         tileV[threadIdx.y][threadIdx.x] =
-            (col < b && v_row < n) ? V_block[col * n + v_row] : 0.0;
+            (col < b && v_row < n) ? V_block[static_cast<size_t>(col) * n + v_row] : 0.0;
 
         __syncthreads();
 
@@ -85,7 +182,7 @@ __global__ void matvec_block_kernel(const double* __restrict__ A,
     }
 
     if (row < n && col < b) {
-        W[col * n + row] = sum;
+        W[static_cast<size_t>(col) * n + row] = sum;
     }
 }
 
@@ -141,46 +238,34 @@ __global__ void ritz_vectors_kernel(const double* __restrict__ V,
     }
 }
 
-__global__ void fused_residual_precond_kernel(const double* __restrict__ X_r,
-                                              const double* __restrict__ AX_r,
+// Batched across all nroots via blockIdx.y; saves raw residual in R and
+// preconditioned correction in T, accumulating ||r||^2 per root in d_norm_sq[r].
+__global__ void fused_residual_precond_kernel(const double* __restrict__ X,
+                                              const double* __restrict__ AX,
                                               const double* __restrict__ diagA,
-                                              double* __restrict__ T_r,
+                                              double* __restrict__ R,
+                                              double* __restrict__ T,
                                               double* __restrict__ d_norm_sq,
-                                              double lambda, int n) {
+                                              const double* __restrict__ lambdas,
+                                              int n) {
+    int r = blockIdx.y;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t offset = static_cast<size_t>(r) * n + idx;
+    double lambda = lambdas[r];
     double r_sq = 0.0;
 
     if (idx < n) {
-        double res = AX_r[idx] - lambda * X_r[idx];
+        double res = AX[offset] - lambda * X[offset];
+        R[offset] = res;
         r_sq = res * res;
 
         double denom = diagA[idx] - lambda;
-        T_r[idx] = (fabs(denom) > kPrecondEps) ? (res / denom) : res;
+        T[offset] = (fabs(denom) > kPrecondEps) ? (res / denom) : res;
     }
 
     double block_sum = block_reduce_sum(r_sq);
     if (threadIdx.x == 0 && block_sum > 0.0) {
-        atomicAdd(d_norm_sq, block_sum);
-    }
-}
-
-__global__ void dot_kernel(const double* __restrict__ a,
-                           const double* __restrict__ b,
-                           double* __restrict__ d_out, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    double val = (idx < n) ? (a[idx] * b[idx]) : 0.0;
-    double block_sum = block_reduce_sum(val);
-    if (threadIdx.x == 0 && block_sum != 0.0) {
-        atomicAdd(d_out, block_sum);
-    }
-}
-
-__global__ void axpy_kernel(double* __restrict__ y,
-                            const double* __restrict__ x,
-                            double alpha, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        y[idx] += alpha * x[idx];
+        atomicAdd(&d_norm_sq[r], block_sum);
     }
 }
 
@@ -191,34 +276,67 @@ __global__ void scale_kernel(double* __restrict__ x, double alpha, int n) {
     }
 }
 
-// Host helper: GPU dot product
-double gpu_dot(const double* d_a, const double* d_b, double* d_scalar, int n) {
-    CUDA_CHECK(cudaMemset(d_scalar, 0, sizeof(double)));
-    int grid = (n + kBlockSize - 1) / kBlockSize;
-    dot_kernel<<<grid, kBlockSize>>>(d_a, d_b, d_scalar, n);
-    double result = 0.0;
-    CUDA_CHECK(cudaMemcpy(&result, d_scalar, sizeof(double), cudaMemcpyDeviceToHost));
-    return result;
+__global__ void gs_coeffs_kernel(const double* __restrict__ V,
+                                 const double* __restrict__ v,
+                                 double* __restrict__ coef,
+                                 int n, int m) {
+    int j = blockIdx.x;
+    const double* a = (j < m) ? V + static_cast<size_t>(j) * n : v;
+
+    double partial = 0.0;
+    for (int k = threadIdx.x; k < n; k += blockDim.x) {
+        partial += a[k] * v[k];
+    }
+    double total = block_reduce_sum(partial);
+    if (threadIdx.x == 0) coef[j] = total;
 }
 
-// Host helper: Two-pass Classical Gram-Schmidt on GPU
-bool gpu_orthonormalize_against(const double* d_V, int m, double* d_v,
-                                double* d_scalar, int n) {
-    double orig_norm_sq = gpu_dot(d_v, d_v, d_scalar, n);
-    if (!std::isfinite(orig_norm_sq) || orig_norm_sq <= 0.0) return false;
-    double orig_norm = std::sqrt(orig_norm_sq);
+__global__ void gs_update_kernel(const double* __restrict__ V,
+                                 const double* __restrict__ coef,
+                                 double* __restrict__ v,
+                                 int n, int m) {
+    __shared__ double s_coef[kBlockSize];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
 
+    double acc = 0.0;
+    for (int base = 0; base < m; base += kBlockSize) {
+        int cnt = min(kBlockSize, m - base);
+        if (threadIdx.x < cnt) s_coef[threadIdx.x] = coef[base + threadIdx.x];
+        __syncthreads();
+        if (i < n) {
+            for (int jj = 0; jj < cnt; ++jj) {
+                acc += s_coef[jj] * V[static_cast<size_t>(base + jj) * n + i];
+            }
+        }
+        __syncthreads();
+    }
+    if (i < n) v[i] -= acc;
+}
+
+bool gpu_orthonormalize_against(const double* d_V, int m, double* d_v,
+                                double* d_work, int n) {
     int grid = (n + kBlockSize - 1) / kBlockSize;
+
     for (int pass = 0; pass < 2; ++pass) {
-        for (int j = 0; j < m; ++j) {
-            const double* d_vj = d_V + static_cast<size_t>(j) * n;
-            double proj = gpu_dot(d_vj, d_v, d_scalar, n);
-            axpy_kernel<<<grid, kBlockSize>>>(d_v, d_vj, -proj, n);
+        int coef_blocks = (pass == 0) ? m + 1 : m;
+        if (coef_blocks > 0) {
+            gs_coeffs_kernel<<<coef_blocks, kBlockSize>>>(d_V, d_v, d_work, n, m);
+        }
+        if (m > 0) {
+            gs_update_kernel<<<grid, kBlockSize>>>(d_V, d_work, d_v, n, m);
         }
     }
+    gs_coeffs_kernel<<<1, kBlockSize>>>(d_V, d_v, d_work + m + 1, n, 0);
 
-    double new_norm_sq = gpu_dot(d_v, d_v, d_scalar, n);
+    double norms_sq[2];
+    CUDA_CHECK(cudaMemcpy(norms_sq, d_work + m, 2 * sizeof(double),
+                          cudaMemcpyDeviceToHost));
+    double orig_norm_sq = norms_sq[0];
+    double new_norm_sq = norms_sq[1];
+
+    if (!std::isfinite(orig_norm_sq) || orig_norm_sq <= 0.0) return false;
     if (!std::isfinite(new_norm_sq) || new_norm_sq <= 0.0) return false;
+    double orig_norm = std::sqrt(orig_norm_sq);
     double new_norm = std::sqrt(new_norm_sq);
 
     if (new_norm <= kLinDepTol * orig_norm) return false;
@@ -236,54 +354,64 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
     const int k_init = guess.cols();
     const int max_subspace = std::min(n, k_init + max_iter * nroots);
 
-    // Flatten A (row-major) and extract diagonal
-    std::vector<double> h_A(static_cast<size_t>(n) * n);
+    GpuWorkspace& ws = get_workspace();
+    ws.ensure(n, max_subspace, nroots);
+
+    double* d_A = ws.d_A;
+    double* d_diagA = ws.d_diagA;
+    double* d_V = ws.d_V;
+    double* d_AV = ws.d_AV;
+    double* d_X = ws.d_X;
+    double* d_AX = ws.d_AX;
+    double* d_R = ws.d_R;
+    double* d_T = ws.d_T;
+    double* d_H = ws.d_H;
+    double* d_Q = ws.d_Q;
+    double* d_norm_sq = ws.d_norm_sq;
+    double* d_gs_work = ws.d_gs_work;
+
+    // Copy contiguous A directly without flattening, and upload diagonal
     std::vector<double> h_diagA(n);
-    for (int i = 0; i < n; ++i) {
-        h_diagA[i] = A[i][i];
-        for (int j = 0; j < n; ++j) {
-            h_A[static_cast<size_t>(i) * n + j] = A[i][j];
-        }
+    for (int i = 0; i < n; ++i) h_diagA[i] = A[i][i];
+
+    if (n > 0) {
+        CUDA_CHECK(cudaMemcpy(d_A, &A[0][0], static_cast<size_t>(n) * n * sizeof(double),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_diagA, h_diagA.data(), n * sizeof(double),
+                              cudaMemcpyHostToDevice));
     }
 
-    // Allocate persistent GPU memory
-    double *d_A = nullptr, *d_diagA = nullptr;
-    double *d_V = nullptr, *d_AV = nullptr;
-    double *d_X = nullptr, *d_AX = nullptr, *d_T = nullptr;
-    double *d_H = nullptr, *d_Q = nullptr, *d_scalar = nullptr;
+    // Batch-upload initial guesses column-major into d_V, then orthonormalize in place
+    int init_cols = std::min(k_init, max_subspace);
+    std::vector<double> h_guess_cm(static_cast<size_t>(init_cols) * n);
+    for (int j = 0; j < init_cols; ++j) {
+        for (int i = 0; i < n; ++i) {
+            h_guess_cm[static_cast<size_t>(j) * n + i] = guess[i][j];
+        }
+    }
+    if (init_cols > 0 && n > 0) {
+        CUDA_CHECK(cudaMemcpy(d_V, h_guess_cm.data(), h_guess_cm.size() * sizeof(double),
+                              cudaMemcpyHostToDevice));
+    }
 
-    CUDA_CHECK(cudaMalloc(&d_A, static_cast<size_t>(n) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_diagA, n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_V, static_cast<size_t>(max_subspace) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_AV, static_cast<size_t>(max_subspace) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_X, static_cast<size_t>(nroots) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_AX, static_cast<size_t>(nroots) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_T, static_cast<size_t>(nroots) * n * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(max_subspace) * max_subspace * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_Q, static_cast<size_t>(max_subspace) * nroots * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_scalar, sizeof(double)));
-
-    CUDA_CHECK(cudaMemcpy(d_A, h_A.data(), h_A.size() * sizeof(double), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_diagA, h_diagA.data(), n * sizeof(double), cudaMemcpyHostToDevice));
-
-    // Seed initial basis V on GPU and orthonormalize
     int m = 0;
-    std::vector<double> h_col(n);
     auto t0 = Clock::now();
-    for (int j = 0; j < k_init && m < max_subspace; ++j) {
-        for (int i = 0; i < n; ++i) h_col[i] = guess[i][j];
+    for (int j = 0; j < init_cols; ++j) {
+        double* d_cand = d_V + static_cast<size_t>(j) * n;
         double* d_dest = d_V + static_cast<size_t>(m) * n;
-        CUDA_CHECK(cudaMemcpy(d_dest, h_col.data(), n * sizeof(double), cudaMemcpyHostToDevice));
-        if (gpu_orthonormalize_against(d_V, m, d_dest, d_scalar, n)) {
+        if (d_cand != d_dest) {
+            CUDA_CHECK(cudaMemcpy(d_dest, d_cand, n * sizeof(double), cudaMemcpyDeviceToDevice));
+        }
+        if (gpu_orthonormalize_against(d_V, m, d_dest, d_gs_work, n)) {
             ++m;
         }
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
     res.profile.orthogonalize += elapsed_sec(t0);
 
     int computed_av = 0;
     std::vector<double> h_H_buf;
     std::vector<double> h_Q_buf;
+    std::vector<double> h_norm_sq(nroots, 0.0);
     res.eigenvalues.resize(nroots, 0.0);
     res.residual_norms.resize(nroots, 0.0);
 
@@ -292,7 +420,7 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
         res.iterations = iter + 1;
         res.subspace_size = m;
 
-        
+        // 1. Blocked matrix-vector products on newly added basis vectors
         int new_vecs = m - computed_av;
         if (new_vecs > 0) {
             t0 = Clock::now();
@@ -303,25 +431,24 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
                 d_V + static_cast<size_t>(computed_av) * n,
                 d_AV + static_cast<size_t>(computed_av) * n,
                 n, new_vecs);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            res.profile.matvec += elapsed_sec(t0);
             computed_av = m;
+            res.profile.matvec += elapsed_sec(t0);
         }
 
-        
+        // 2. Rayleigh-Ritz projection H = V^T (AV) (queues asynchronously in stream 0)
         t0 = Clock::now();
         {
             dim3 grid(m, m);
             project_kernel<<<grid, kBlockSize>>>(d_V, d_AV, d_H, n, m);
-            CUDA_CHECK(cudaDeviceSynchronize());
         }
-        res.profile.project += elapsed_sec(t0);
-
-        t0 = Clock::now();
         h_H_buf.resize(static_cast<size_t>(m) * m);
+        // Implicitly synchronizes stream 0 before reading H on host
         CUDA_CHECK(cudaMemcpy(h_H_buf.data(), d_H, h_H_buf.size() * sizeof(double),
                               cudaMemcpyDeviceToHost));
+        res.profile.project += elapsed_sec(t0);
 
+        // 3. Host Jacobi diagonalization on small m x m matrix
+        t0 = Clock::now();
         Matrix H_mat(m, m);
         for (int i = 0; i < m; ++i)
             for (int j = 0; j < m; ++j)
@@ -343,42 +470,46 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
                 h_Q_buf[k * nroots + r] = Q_mat[k][col];
             }
         }
+        // Reuse d_norm_sq temporarily to pass eigenvalues to the GPU
+        CUDA_CHECK(cudaMemcpy(d_norm_sq, res.eigenvalues.data(), nroots * sizeof(double),
+                              cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_Q, h_Q_buf.data(), h_Q_buf.size() * sizeof(double),
                               cudaMemcpyHostToDevice));
         res.profile.eigensolve += elapsed_sec(t0);
 
-        
+        // 4. Ritz vectors + batched residual & preconditioning across all roots
         t0 = Clock::now();
         int grid1d = (n + kBlockSize - 1) / kBlockSize;
         size_t smem_bytes = static_cast<size_t>(m) * nroots * sizeof(double);
         ritz_vectors_kernel<<<grid1d, kBlockSize, smem_bytes>>>(
             d_V, d_AV, d_Q, d_X, d_AX, n, m, nroots);
 
+        // Copy lambdas into d_gs_work[0..nroots-1], zero d_norm_sq[0..nroots-1]
+        CUDA_CHECK(cudaMemcpy(d_gs_work, d_norm_sq, nroots * sizeof(double),
+                              cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemset(d_norm_sq, 0, nroots * sizeof(double)));
+
+        dim3 res_grid(grid1d, nroots);
+        fused_residual_precond_kernel<<<res_grid, kBlockSize>>>(
+            d_X, d_AX, d_diagA, d_R, d_T, d_norm_sq, d_gs_work, n);
+
+        CUDA_CHECK(cudaMemcpy(h_norm_sq.data(), d_norm_sq, nroots * sizeof(double),
+                              cudaMemcpyDeviceToHost));
+
         bool all_converged = true;
         for (int r = 0; r < nroots; ++r) {
-            CUDA_CHECK(cudaMemset(d_scalar, 0, sizeof(double)));
-            fused_residual_precond_kernel<<<grid1d, kBlockSize>>>(
-                d_X + static_cast<size_t>(r) * n,
-                d_AX + static_cast<size_t>(r) * n,
-                d_diagA,
-                d_T + static_cast<size_t>(r) * n,
-                d_scalar, res.eigenvalues[r], n);
-
-            double norm_sq = 0.0;
-            CUDA_CHECK(cudaMemcpy(&norm_sq, d_scalar, sizeof(double), cudaMemcpyDeviceToHost));
-            res.residual_norms[r] = std::sqrt(norm_sq);
+            res.residual_norms[r] = std::sqrt(h_norm_sq[r]);
             if (res.residual_norms[r] >= tol) {
                 all_converged = false;
             }
         }
-        CUDA_CHECK(cudaDeviceSynchronize());
-        res.profile.ritz += elapsed_sec(t0);  
+        res.profile.ritz += elapsed_sec(t0);
         if (all_converged) {
             res.converged = true;
             break;
         }
 
-        
+        // 5. Subspace expansion with raw-residual fallback (matches davidson.cpp)
         t0 = Clock::now();
         int added = 0;
         for (int r = 0; r < nroots && m < max_subspace; ++r) {
@@ -388,40 +519,47 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
             CUDA_CHECK(cudaMemcpy(d_dest, d_T + static_cast<size_t>(r) * n,
                                   n * sizeof(double), cudaMemcpyDeviceToDevice));
 
-            if (gpu_orthonormalize_against(d_V, m, d_dest, d_scalar, n)) {
+            if (gpu_orthonormalize_against(d_V, m, d_dest, d_gs_work, n)) {
                 ++m;
                 ++added;
             } else {
                 ++res.dropped_corrections;
             }
         }
-        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // Fallback: if all preconditioned corrections were dropped, try raw residuals
+        if (added == 0) {
+            for (int r = 0; r < nroots && m < max_subspace; ++r) {
+                if (res.residual_norms[r] < tol) continue;
+
+                double* d_dest = d_V + static_cast<size_t>(m) * n;
+                CUDA_CHECK(cudaMemcpy(d_dest, d_R + static_cast<size_t>(r) * n,
+                                      n * sizeof(double), cudaMemcpyDeviceToDevice));
+
+                if (gpu_orthonormalize_against(d_V, m, d_dest, d_gs_work, n)) {
+                    ++m;
+                    ++added;
+                }
+            }
+        }
         res.profile.orthogonalize += elapsed_sec(t0);
 
         if (added == 0) break;
         ++res.expansions;
     }
 
-    
+    // Copy converged eigenvectors back to host
     res.eigenvectors = Matrix(n, nroots);
     std::vector<double> h_X(static_cast<size_t>(nroots) * n);
-    CUDA_CHECK(cudaMemcpy(h_X.data(), d_X, h_X.size() * sizeof(double), cudaMemcpyDeviceToHost));
-    for (int r = 0; r < nroots; ++r) {
-        for (int i = 0; i < n; ++i) {
-            res.eigenvectors[i][r] = h_X[static_cast<size_t>(r) * n + i];
+    if (n > 0 && nroots > 0) {
+        CUDA_CHECK(cudaMemcpy(h_X.data(), d_X, h_X.size() * sizeof(double),
+                              cudaMemcpyDeviceToHost));
+        for (int r = 0; r < nroots; ++r) {
+            for (int i = 0; i < n; ++i) {
+                res.eigenvectors[i][r] = h_X[static_cast<size_t>(r) * n + i];
+            }
         }
     }
-
-    cudaFree(d_A);
-    cudaFree(d_diagA);
-    cudaFree(d_V);
-    cudaFree(d_AV);
-    cudaFree(d_X);
-    cudaFree(d_AX);
-    cudaFree(d_T);
-    cudaFree(d_H);
-    cudaFree(d_Q);
-    cudaFree(d_scalar);
 
     return res;
 }
