@@ -3,11 +3,11 @@
 For each n in CASES the fixture A (diagonal 1..n, both adjacent diagonals 0.2)
 is built here from the spec, and NumPy's eigvalsh(A)[:2] is passed to the C++
 check as the independent reference. Every case runs on serial, OpenMP (with
-up to 8 threads), CUDA, and cuBLAS; the dependent-vector drop criterion is checked
-last. Exits 0 only if every run passes.
+up to 8 threads), CUDA, cuBLAS, and CUDA-matvec-only; the dependent-vector drop
+criterion is checked last. Exits 0 only if every run passes.
 
 Usage (needs nvcc, g++ with OpenMP, and NumPy; works from any directory):
-    python3 checks/run_davidson_e2e.py              # -O2 nvcc build (serial + openmp + cuda + cublas)
+    python3 checks/run_davidson_e2e.py              # -O2 nvcc build (serial + openmp + cuda + cublas + cuda_matvec)
     python3 checks/run_davidson_e2e.py --sanitize   # ASan + UBSan g++ build (CPU backends only)
 """
 
@@ -26,7 +26,7 @@ import numpy as np  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CASES = (8, 64)  # must match kCases in checks/davidson_e2e.cpp
-BACKENDS = ("serial", "openmp", "cuda", "cublas")
+BACKENDS = ("serial", "openmp", "cuda", "cublas", "cuda_matvec")
 OMP_THREADS = min(8, len(os.sched_getaffinity(0)))
 
 
@@ -58,6 +58,7 @@ with tempfile.TemporaryDirectory() as tmp:
                  "-Xcompiler", "-fopenmp,-Wall,-Wextra",
                  f"-I{ROOT}", str(ROOT / "matrix.cpp"), str(ROOT / "davidson.cpp"),
                  str(ROOT / "davidson.cu"), str(ROOT / "davidson_cublas.cu"),
+                 str(ROOT / "davidson_cuda_matvec.cu"),
                  str(ROOT / "checks" / "davidson_e2e.cpp"), "-lcublas",
                  "-o", str(exe)]
 

@@ -25,7 +25,7 @@ bool orthonormalize_against(const std::vector<std::vector<double>>& basis,
 // the A v matvec, across threads (OMP_NUM_THREADS); all other kernels are
 // shared with Serial. Without -fopenmp the OpenMP backend runs single-threaded.
 // CUDA offloads the Davidson loop to the GPU via DavidsonCUDA (requires -DUSE_CUDA).
-enum class Backend { Serial, OpenMP, CUDA, CuBLAS };
+enum class Backend { Serial, OpenMP, CUDA, CuBLAS, CUDAMatvecOnly };
 
 // Wall-clock seconds spent in each kernel during one Davidson call.
 struct DavidsonProfile {
@@ -63,4 +63,6 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
 // GPU implementation with CuBLAS
 DavidsonResult DavidsonCuBLAS(const Matrix& A, const Matrix& guess, int nroots,
                               double tol, int max_iter);
+
+DavidsonResult DavidsonCUDAMatvecOnly(const Matrix& A, const Matrix& guess, int nroots, double tol, int max_iter);
 #endif

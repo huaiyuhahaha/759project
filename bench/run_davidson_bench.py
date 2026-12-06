@@ -1,13 +1,13 @@
 """Benchmark the Davidson solver: serial baseline, OpenMP backend, CUDA backend, and PySCF.
 
-Builds bench/davidson_bench.cpp (and davidson.cu, davidson_cublas.cu) once; all C++ / CUDA backends
-live in the same binary, so compiler flags are identical. For each n it first
-writes the inputs with `davidson_bench <n> dump`: the seeded matrix and the
+Builds bench/davidson_bench.cpp (and davidson.cu, davidson_cublas.cu, davidson_cuda_matvec.cu)
+once; all C++ / CUDA backends live in the same binary, so compiler flags are identical. For each n
+it first writes the inputs with `davidson_bench <n> dump`: the seeded matrix and the
 initialize_vector(4, A) guess as raw float64. It computes NumPy eigvalsh(A)[:4]
 from that file as the reference. It then runs on those inputs:
 - the C++ serial backend;
 - the C++ OpenMP backend at 1, 2, 4, 8 threads (capped at the CPUs available);
-- the CUDA GPU backend and cuBLAS GPU backend;
+- the CUDA GPU backend, cuBLAS GPU backend, and hybrid CUDA-matvec-only backend;
 - PySCF's davidson1 at 1 and 8 threads, via bench/pyscf_davidson_bench.py.
 
 Usage (needs nvcc, g++ with OpenMP, NumPy and PySCF; works from any directory):
@@ -35,6 +35,7 @@ HOST_FLAGS = ["-march=native", "-fopenmp", "-Wall", "-Wextra"]
 NVCC_FLAGS = ["-std=c++17", "-O3", "-arch=native", "-DUSE_CUDA"]
 CPU_ONLY_FLAGS = ["-std=c++17", "-O3", *HOST_FLAGS, "-pedantic"]
 KERNELS = ("matvec", "orthogonalize", "project", "eigensolve", "ritz", "precondition")
+GPU_BACKENDS = ("cuda", "cublas", "cuda_matvec")
 NROOTS = 4             # kRoots in davidson_bench.cpp
 EIG_MATCH_TOL = 1e-12  # max |eigenvalue(C++ OpenMP) - eigenvalue(C++ serial)|
 REF_ACCEPT = 1e-8      # max |eigenvalue - NumPy eigvalsh| for every run
@@ -97,6 +98,7 @@ with tempfile.TemporaryDirectory() as tmp:
         build = ["nvcc", *NVCC_FLAGS, "-Xcompiler", ",".join(HOST_FLAGS),
                  f"-I{ROOT}", str(ROOT / "matrix.cpp"), str(ROOT / "davidson.cpp"),
                  str(ROOT / "davidson.cu"), str(ROOT / "davidson_cublas.cu"),
+                 str(ROOT / "davidson_cuda_matvec.cu"),
                  str(ROOT / "bench" / "davidson_bench.cpp"), "-lcublas",
                  "-o", str(exe)]
     else:
@@ -132,8 +134,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for t in threads:
             results.append(run_cpp(exe, n, "openmp", t))
         if use_cuda:
-            results.append(run_cpp(exe, n, "cuda", 1))
-            results.append(run_cpp(exe, n, "cublas", 1))
+            for gpu_backend in GPU_BACKENDS:
+                results.append(run_cpp(exe, n, gpu_backend, 1))
         for t in pyscf_threads:
             results.append(run_pyscf(n, inputs, t))
         print(f"  n={n} done", flush=True)
@@ -142,6 +144,7 @@ serial_by_n = {r["n"]: r for r in results if r["backend"] == "serial"}
 omp_by_nt = {(r["n"], r["threads"]): r for r in results if r["backend"] == "openmp"}
 cuda_by_n = {r["n"]: r for r in results if r["backend"] == "cuda"}
 cublas_by_n = {r["n"]: r for r in results if r["backend"] == "cublas"}
+cuda_mv_by_n = {r["n"]: r for r in results if r["backend"] == "cuda_matvec"}
 
 for r in results:
     s = serial_by_n[r["n"]]
@@ -161,7 +164,7 @@ for r in results:
         r["deig"] = max(abs(a - b) for a, b in zip(r["eigenvalues"], s["eigenvalues"]))
         if r["iterations"] != s["iterations"] or r["deig"] > EIG_MATCH_TOL:
             failures.append(f"{label}: differs from serial (iterations or eigenvalues)")
-    if r["backend"] in ("cuda", "cublas"):
+    if r["backend"] in GPU_BACKENDS:
         r["deig"] = max(abs(a - b) for a, b in zip(r["eigenvalues"], s["eigenvalues"]))
         if r["deig"] > REF_ACCEPT:
             failures.append(f"{label}: differs from serial by {r['deig']:.3e}")
@@ -173,7 +176,7 @@ print("input checksums (dump = every run): "
       + "  ".join(f"n={n}: {c}" for n, c in dump_checksum.items()) + "\n")
 
 print("C++ / CUDA solver")
-header = (f"{'n':>5} {'backend':>8} {'thr':>3} {'median ms':>10} {'speedup':>8} {'iters':>5} "
+header = (f"{'n':>5} {'backend':>11} {'thr':>3} {'median ms':>10} {'speedup':>8} {'iters':>5} "
           f"{'subspace':>8} {'max resid (indep)':>17} {'max|dEig| vs serial':>19} "
           f"{'max|eig-eigvalsh|':>17} {'exit':>4}")
 print(header)
@@ -181,8 +184,8 @@ print("-" * len(header))
 for r in results:
     if r["backend"] == "pyscf":
         continue
-    thr_label = "gpu" if r["backend"] in ("cuda", "cublas") else r["threads"]
-    print(f"{r['n']:>5} {r['backend']:>8} {thr_label:>3} {1e3 * r['median']:>10.2f} "
+    thr_label = "gpu" if r["backend"] in GPU_BACKENDS else r["threads"]
+    print(f"{r['n']:>5} {r['backend']:>11} {thr_label:>3} {1e3 * r['median']:>10.2f} "
           f"{r['speedup']:>8.2f} {r['iterations']:>5} {r['subspace']:>8} "
           f"{r['max_residual']:>17.3e} {r.get('deig', 0.0):>19.3e} {r['ref_err']:>17.3e} "
           f"{r['exit_code']:>4}")
@@ -196,7 +199,7 @@ def print_profile(title, rows):
         total = r["median"]
         cells = [r["profile"][k] for k in KERNELS]
         other = total - sum(cells)
-        thr_label = "gpu" if r["backend"] in ("cuda", "cublas") else r["threads"]
+        thr_label = "gpu" if r["backend"] in GPU_BACKENDS else r["threads"]
         print(f"{r['n']:>5} {thr_label:>3} {1e3 * total:>9.2f} "
               + " ".join(f"{1e3 * c:>7.2f} ({100 * c / total:>3.0f}%)" for c in cells)
               + f" {1e3 * other:>7.2f} ({100 * other / total:>3.0f}%)")
@@ -216,11 +219,15 @@ cublas_rows = [r for r in results if r["backend"] == "cublas"]
 if cublas_rows:
     print_profile("cuBLAS kernel profile (note: host-device transfers & sync appear in 'other' if unprofiled):",
                   cublas_rows)
+cuda_mv_rows = [r for r in results if r["backend"] == "cuda_matvec"]
+if cuda_mv_rows:
+    print_profile("CUDA-matvec-only kernel profile (GPU matvec + PCIe transfers, CPU subspace ops):",
+                  cuda_mv_rows)
 
 pyscf_rows = [r for r in results if r["backend"] == "pyscf"]
 if pyscf_rows:
     print("\nPySCF davidson1 vs C++ / CUDA (same input bytes and guess)")
-    header = (f"{'n':>5} {'thr':>3} {'solver':>10} {'median ms':>10} {'vs C++ serial':>13} "
+    header = (f"{'n':>5} {'thr':>3} {'solver':>13} {'median ms':>10} {'vs C++ serial':>13} "
               f"{'PySCF/C++ omp':>13} {'iters':>5} {'matvecs':>7} {'conv flags':>10} "
               f"{'max resid (indep)':>17} {'||XtX-I||_F':>11} {'max|eig-eigvalsh|':>17} "
               f"{'exit':>4}")
@@ -232,17 +239,18 @@ if pyscf_rows:
         cpp_rows = ([("C++ serial", serial_by_n[n])] if t == 1 else []) + \
                    ([("C++ OpenMP", omp_by_nt[(n, t)])] if (n, t) in omp_by_nt else []) + \
                    ([("C++ CUDA", cuda_by_n[n])] if is_last_thr and n in cuda_by_n else []) + \
-                   ([("C++ cuBLAS", cublas_by_n[n])] if is_last_thr and n in cublas_by_n else [])
+                   ([("C++ cuBLAS", cublas_by_n[n])] if is_last_thr and n in cublas_by_n else []) + \
+                   ([("C++ CUDA-mv", cuda_mv_by_n[n])] if is_last_thr and n in cuda_mv_by_n else [])
         for name, r in cpp_rows:
-            thr_label = "gpu" if name in ("C++ CUDA", "C++ cuBLAS") else t
-            print(f"{n:>5} {thr_label:>3} {name:>10} {1e3 * r['median']:>10.2f} {r['speedup']:>13.2f} "
+            thr_label = "gpu" if name in ("C++ CUDA", "C++ cuBLAS", "C++ CUDA-mv") else t
+            print(f"{n:>5} {thr_label:>3} {name:>13} {1e3 * r['median']:>10.2f} {r['speedup']:>13.2f} "
                   f"{'':>13} {r['iterations']:>5} {r['subspace']:>7} "
                   f"{'all' if r['converged'] else 'NOT':>10} {r['max_residual']:>17.3e} "
                   f"{r['orth_error']:>11.3e} {r['ref_err']:>17.3e} {r['exit_code']:>4}")
         omp = omp_by_nt.get((n, t))
         ratio = f"{p['median'] / omp['median']:.2f}" if omp else "-"
         flags = "".join("T" if c else "F" for c in p["conv"])
-        print(f"{n:>5} {t:>3} {'PySCF':>10} {1e3 * p['median']:>10.2f} {p['speedup']:>13.2f} "
+        print(f"{n:>5} {t:>3} {'PySCF':>13} {1e3 * p['median']:>10.2f} {p['speedup']:>13.2f} "
               f"{ratio:>13} {p['iterations']:>5} {p['matvecs']:>7} {flags:>10} "
               f"{p['max_residual']:>17.3e} {p['orth_error']:>11.3e} {p['ref_err']:>17.3e} "
               f"{p['exit_code']:>4}")

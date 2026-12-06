@@ -432,6 +432,9 @@ DavidsonResult DavidsonCUDA(const Matrix& A, const Matrix& guess, int nroots,
                 d_AV + static_cast<size_t>(computed_av) * n,
                 n, new_vecs);
             computed_av = m;
+            // Wait for the matvec to finish so the timer measures its run time,
+            // not just the asynchronous launch.
+            CUDA_CHECK(cudaDeviceSynchronize());
             res.profile.matvec += elapsed_sec(t0);
         }
 

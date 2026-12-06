@@ -246,6 +246,8 @@ int main(int argc, char** argv) {
         backend = Backend::CUDA;
     else if (std::strcmp(argv[2], "cublas") == 0)
         backend = Backend::CuBLAS;
+    else if (std::strcmp(argv[2], "cuda_matvec") == 0)
+        backend = Backend::CUDAMatvecOnly;
     else {
         std::fprintf(stderr, "bad backend '%s'\n", argv[2]);
         return 2;
